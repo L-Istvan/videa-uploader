@@ -1,4 +1,5 @@
 """Unofficial Videa browser upload and receipt verification."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -65,26 +66,58 @@ def normalize_tags(tags):
     return result
 
 
+@contextmanager
+def metadata_step(name):
+    try:
+        yield
+    except PlaywrightError as error:
+        # A Playwright hívásnaplója érzékeny mezőértékeket is tartalmazhat.
+        raise RuntimeError(f'Videa adatlapkitöltés: {name}; hibatípus: {type(error).__name__}.') from None
+
+
 def fill_metadata(page, title, description, *, category='film/animáció', tags=()):
-    page.get_by_label('Tartalom típusa:').select_option('0')
-    page.locator('#title').fill(title)
-    page.locator('.se-wrapper-inner.se-wrapper-wysiwyg').fill(description)
-    page.locator('#category_select').select_option(label=category)
-    if tags:
-        field = page.get_by_role('textbox', name='Címkék:', exact=True)
-        for tag in tags:
-            field.fill(tag)
-            field.press('Enter')
-        registered = page.locator('.videa-keyword[data-value]').evaluate_all(
-            '(nodes) => nodes.map(node => node.getAttribute("data-value"))')
-        if not set(tags).issubset(registered):
-            raise RuntimeError('A Videa nem vette át az összes megadott címkét.')
-    page.locator('#paidpromotion-no').check()
-    read_terms = page.get_by_role('button', name='Elolvasom', exact=True)
-    if read_terms.is_visible():
-        read_terms.click()
-        page.get_by_role('button', name='Popup bezárása', exact=True).click()
-    page.locator('input[name="copyright"]').check()
+    with metadata_step('tartalomtípus'):
+        page.locator('#item_content_rating').select_option('0')
+    with metadata_step('cím'):
+        page.locator('#title').fill(title)
+    with metadata_step('leírás'):
+        page.locator('.se-wrapper-inner.se-wrapper-wysiwyg').fill(description)
+    with metadata_step('kategória'):
+        # A normál Videa film/animáció kategóriájának nyelvfüggetlen azonosítója.
+        if category.casefold() in ('film/animáció', 'film & animation', '13'):
+            page.locator('#category_select').select_option(value='13')
+        elif category.isdecimal():
+            page.locator('#category_select').select_option(value=category)
+        else:
+            page.locator('#category_select').select_option(label=category)
+    with metadata_step('címkék'):
+        if tags:
+            field = page.locator('#video-upload-keywords-text')
+            for tag in tags:
+                field.fill(tag)
+                field.press('Enter')
+            registered = page.locator('.videa-keyword[data-value]').evaluate_all(
+                '(nodes) => nodes.map(node => node.getAttribute("data-value"))')
+            if not set(tags).issubset(registered):
+                raise RuntimeError('A Videa nem vette át az összes megadott címkét.')
+    with metadata_step('fizetett promóció és szerzői jogi nyilatkozat'):
+        page.locator('#paidpromotion-no').check()
+        copyright = page.locator('input[name="copyright"]')
+        if copyright.is_disabled():
+            page.locator('button[data-enable-input="copyright"]').click()
+            page.locator('.videa-popup-content-close-button:visible').click()
+        copyright.check()
+
+
+def owns_draft_link(html, vcode):
+    for link in BeautifulSoup(html, 'html.parser').find_all('a', href=True):
+        url = urlparse(urljoin(HOME, link['href']))
+        if (url.scheme == 'https' and url.hostname in ('videa.hu', 'www.videa.hu')
+                and not url.username and not url.password and url.port in (None, 443)
+                and url.path.rstrip('/') == '/feltoltes/' + vcode):
+            return True
+    return False
+
 
 def is_save_response(response):
     url = urlparse(response.url)
@@ -94,7 +127,7 @@ def is_save_response(response):
             and response.request.method == 'POST')
 
 def saved_video_url(html, vcode):
-    """Csak a konkrét videóazonosító saját listában talált linkje bizonyít sikeres mentést."""
+    """A konkrét videó linkje; önmagában nem igazolja az adatlap sikeres mentését."""
     for link in BeautifulSoup(html, 'html.parser').find_all('a', href=True):
         href = urljoin(HOME, link['href'])
         url = urlparse(href)
@@ -106,11 +139,35 @@ def saved_video_url(html, vcode):
     return None
 
 def upload_video(video, *, title, description='', headless=False,
+                 timeout_seconds=7200, session_path=SESSION, email=None, password=None,
+                 category='film/animáció', state_path=None, force=False, tags=()):
+    """Upload once, or finish metadata on a verified owned uploaded draft."""
+    state_path = (Path(state_path).expanduser().resolve() if state_path is not None
+                  else Path(video).expanduser().resolve().with_suffix('.videa.json'))
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_name(state_path.name + '.lock')
+    try:
+        lock = lock_path.open('x')
+    except FileExistsError:
+        raise RuntimeError(f'Másik vagy megszakadt feltöltő zárolása: {lock_path}. '
+                           'Csak a korábbi folyamat leállásának ellenőrzése után töröld a zárfájlt.') from None
+    try:
+        with lock:
+            return _upload_video(video, title=title, description=description, headless=headless,
+                                 timeout_seconds=timeout_seconds, session_path=session_path,
+                                 email=email, password=password, category=category,
+                                 state_path=state_path, force=force, tags=tags)
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
+def _upload_video(video, *, title, description='', headless=False,
                  timeout_seconds=7200, session_path=SESSION, email=None, password=None, category='film/animáció', state_path=None, force=False, tags=()):
     """Az eredeti MP4-et küldi fel; nem éget rá és nem csatol külön feliratot.
 
     A force=True archiválja a korábbi állapotot és új feltöltést indít.
-    Egyébként bizonytalan korábbi kísérletet nem ismétel meg. A .videa.json fájlt csak a
+    Az uploaded állapot saját piszkozatának adatlapját fájlátvitel nélkül folytatja.
+    Más bizonytalan korábbi kísérletet nem ismétel meg. A .videa.json fájlt csak a
     saját Videa-videólistád ellenőrzése után szabad kézzel törölni vagy javítani.
     """
     video = Path(video).expanduser().resolve()
@@ -127,6 +184,7 @@ def upload_video(video, *, title, description='', headless=False,
         backup = state_path.with_name(f'{state_path.stem}.backup-{uuid4().hex}{state_path.suffix}')
         state_path.rename(backup)
         print(f'Videa: kényszerített új feltöltés; a korábbi állapot mentése: {backup}', flush=True)
+    resuming = False
     if state_path.exists():
         state = json.loads(state_path.read_text())
         if state.get('file') != identity:
@@ -136,14 +194,19 @@ def upload_video(video, *, title, description='', headless=False,
                   'Az új cím és leírás ilyenkor nem módosítja a meglévő videót. '
                   'Ezeket a Videa webes felületén szerkesztheted.', flush=True)
             return state['url']
-        raise RuntimeError(f'Korábbi Videa-feltöltés eredménye bizonytalan ({state.get("status")}). '
-                           f'Ellenőrizd a saját videóidat és ezt a mentést: {state_path}')
+        if (state.get('status') == 'uploaded' and isinstance(state.get('vcode'), str)
+                and re.fullmatch(r'[A-Za-z0-9]{16}', state['vcode'])):
+            resuming = True
+        else:
+            raise RuntimeError(f'Korábbi Videa-feltöltés eredménye bizonytalan ({state.get("status")}). '
+                               f'Ellenőrizd a saját videóidat és ezt a mentést: {state_path}')
 
     session_path = Path(session_path).expanduser()
     # Az x mód a párhuzamos feltöltés véletlen elindítását is megakadályozza.
-    state = {'file': identity, 'status': 'preparing'}
-    with state_path.open('x', encoding='utf-8') as file:
-        json.dump(state, file)
+    if not resuming:
+        state = {'file': identity, 'status': 'preparing'}
+        with state_path.open('x', encoding='utf-8') as file:
+            json.dump(state, file)
     try:
         print('Videa: böngésző indítása' + (' háttérben...' if headless else '...'), flush=True)
         with sync_playwright() as playwright:
@@ -153,40 +216,46 @@ def upload_video(video, *, title, description='', headless=False,
                 page = context.new_page()
                 page.set_default_timeout(30000)
                 print('Videa: feltöltőoldal megnyitása és bejelentkezés ellenőrzése...', flush=True)
-                open_upload(page, email=email, password=password)
+                if resuming:
+                    print('Videa: már feltöltött piszkozat folytatása, új fájlátvitel nélkül...', flush=True)
+                    open_upload(page, email=email, password=password, vcode=state['vcode'])
+                    params = upload_parameters(page.locator('script:not([src])').all_text_contents())
+                    listing = context.request.get(HOME + '/videoim', timeout=30000)
+                    if (params.get('vcode') != state['vcode'] or params.get('is_draft') is not True
+                            or not listing.ok or not owns_draft_link(listing.text(), state['vcode'])):
+                        raise RuntimeError('A mentett videó nem igazolható saját szerkeszthető piszkozatként; '
+                                           'nem töltök fel új fájlt és nem mentek adatlapot.')
+                    vcode = state['vcode']
+                    state['url'] = HOME + '/player?v=' + vcode
+                else:
+                    open_upload(page, email=email, password=password)
                 atomic_json(session_path, context.storage_state())
-                params = upload_parameters(page.locator('script:not([src])').all_text_contents())
-                check_upload_limits(video, params)
-                upload_url = urljoin(page.url, params['upload_url'])
-                state['status'] = 'transferring'
-                atomic_json(state_path, state)
-                print(f'Videa: fájl feltöltése ({stat.st_size / 1_000_000_000:.2f} GB)...', flush=True)
-                with page.expect_response(lambda r: r.url == upload_url and r.request.method == 'POST',
-                                          timeout=timeout_seconds * 1000) as pending:
-                    page.locator('#upFile').set_input_files(str(video))
-                uploaded = checked_response(pending.value, 'fájlfeltöltés')
-                vcode = uploaded.get('vcode', '')
-                if not isinstance(vcode, str) or not re.fullmatch(r'[A-Za-z0-9]{16}', vcode):
-                    raise RuntimeError('A Videa nem adott érvényes videóazonosítót.')
-                state.update(status='uploaded', vcode=vcode, url=HOME + '/player?v=' + vcode)
-                atomic_json(state_path, state)
+                if not resuming:
+                    params = upload_parameters(page.locator('script:not([src])').all_text_contents())
+                    check_upload_limits(video, params)
+                    upload_url = urljoin(page.url, params['upload_url'])
+                    state['status'] = 'transferring'
+                    atomic_json(state_path, state)
+                    print(f'Videa: fájl feltöltése ({stat.st_size / 1_000_000_000:.2f} GB)...', flush=True)
+                    with page.expect_response(lambda r: r.url == upload_url and r.request.method == 'POST',
+                                              timeout=timeout_seconds * 1000) as pending:
+                        page.locator('#upFile').set_input_files(str(video))
+                    uploaded = checked_response(pending.value, 'fájlfeltöltés')
+                    vcode = uploaded.get('vcode', '')
+                    if not isinstance(vcode, str) or not re.fullmatch(r'[A-Za-z0-9]{16}', vcode):
+                        raise RuntimeError('A Videa nem adott érvényes videóazonosítót.')
+                    state.update(status='uploaded', vcode=vcode, url=HOME + '/player?v=' + vcode)
+                    atomic_json(state_path, state)
                 print('Videa: a fájlátvitel kész, a videóadatok kitöltése...', flush=True)
                 fill_metadata(page, title, description, category=category, tags=tags)
                 state['status'] = 'publishing'
                 atomic_json(state_path, state)
                 print('Videa: a fájlátvitel kész, az adatlap mentése következik...', flush=True)
-                try:
-                    with page.expect_response(is_save_response, timeout=60000) as pending:
-                        page.get_by_role('button', name='Mentés', exact=True).click()
-                    checked_response(pending.value, 'adatlapmentés')
-                except PlaywrightError:
-                    # Átirányításkor elveszhet az XHR-válasz. Nem mentünk újra:
-                    # előbb csak olvasással ellenőrizzük a konkrét videóazonosítót.
-                    listing = context.request.get(HOME + '/videoim', timeout=30000)
-                    confirmed = saved_video_url(listing.text(), vcode) if listing.ok else None
-                    if not confirmed:
-                        raise
-                    state['url'] = confirmed
+                # A piszkozat már a fájlátvitel után is megjelenhet a listában:
+                # önmagában a link jelenléte nem igazolja az adatlap mentését.
+                with page.expect_response(is_save_response, timeout=60000) as pending:
+                    page.locator('#form-upload-video input[type="submit"]').click()
+                checked_response(pending.value, 'adatlapmentés')
                 state['status'] = 'complete'
                 atomic_json(state_path, state)
                 return state['url']

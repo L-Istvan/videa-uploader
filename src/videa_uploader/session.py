@@ -11,12 +11,15 @@ SESSION = default_session_path()
 
 def accept_cookies(page):
     try:
-        page.get_by_role('button', name='ELFOGADOM', exact=True).click(timeout=2000)
+        page.get_by_role('button', name=re.compile(r'^(?:ELFOGADOM|ACCEPT(?: ALL)?|I ACCEPT)$', re.I)).click(timeout=2000)
     except PlaywrightTimeout:
         pass  # A korábban elfogadott banner nem jelenik meg újra.
 
-def open_upload(page, *, email=None, password=None):
-    page.goto(HOME + '/feltoltes', wait_until='domcontentloaded')
+def open_upload(page, *, email=None, password=None, vcode=None):
+    if vcode is not None and not re.fullmatch(r'[A-Za-z0-9]{16}', vcode):
+        raise ValueError('Érvénytelen Videa-azonosító.')
+    target = HOME + '/feltoltes' + ('/' + vcode if vcode else '')
+    page.goto(target, wait_until='domcontentloaded')
     accept_cookies(page)
     if urlparse(page.url).path.startswith('/belepes'):
         if not email or not password:
@@ -24,7 +27,7 @@ def open_upload(page, *, email=None, password=None):
         try:
             page.locator('#login-email').fill(email)
             page.locator('#login-password').fill(password)
-            page.locator('#form-login').get_by_role('button', name='Belépés', exact=True).click()
+            page.locator('#form-login input[type="submit"]').click()
             page.wait_for_url(re.compile(r'https://videa\.hu/feltoltes(?:[/?#]|$)'), timeout=60000)
         except PlaywrightError:
             # A Playwright hívásnaplójában a fill() értéke is szerepelhetne.

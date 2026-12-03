@@ -87,7 +87,10 @@ videa-uploader upload video.mp4 --title "Példa" --subtitle subtitles.srt --subt
 
 Az alapértelmezett cél a normál Videa, a kategória pedig `film/animáció`. Másik
 kategóriához a `--category` kapcsolóval add meg a normál feltöltési űrlapon szereplő
-pontos kategórianevet. A kliens nem választja a VideaKid felületét. A böngésző
+pontos kategórianevet vagy kategóriaazonosítót (például `13`).
+Az alapértelmezett `film/animáció` kategória az állandó 13-as azonosítót használja,
+így angol felületen is működik. A belépés, címkék és mentőgomb azonosítása
+független a magyar/angol feliratoktól. A kliens nem választja a VideaKid felületét. A böngésző
 párbeszédablakait az eredeti feltöltési folyamat szerint kezeli: megnyitja a
 feltételek ablakát, bejelöli a kötelező elfogadó jelölőnégyzetet, és azt választja,
 hogy nincs fizetett promóció. A feliratot nem égeti bele az MP4-fájlba.
@@ -160,8 +163,15 @@ paraméter használható. Mindkét művelethez ugyanazt az állapotfájlt add me
 
 - A befejezett feltöltéseket és az azonos feliratokat újabb feltöltés nélkül használja fel.
 - A feltöltés és a videóadatok mentése külön visszaigazolást kap.
-- Ha a videóadatok mentésének visszaigazolása elveszik, a kliens lekéri a videólistát,
-  és a siker jelzése előtt ellenőrzi a pontos videóazonosítót.
+- Ha a fájlátvitel sikeres volt, de az adatlap kitöltése hibázott (`uploaded`),
+  ugyanazzal a paranccsal az igazoltan saját, szerkeszthető piszkozat folytatható;
+  a videófájlt nem küldi fel újra. A helyi fájl azonosságát és a Videa-azonosítót
+  ellenőrzi, és az eredeti bizonylatot megőrzi.
+- Ha a mentés visszaigazolása elveszik (`publishing`), kézi ellenőrzés szükséges.
+  A piszkozat puszta jelenléte a videólistában nem bizonyít sikeres mentést.
+- A `.videa.json.lock` fájl párhuzamos könyvtárhívások ellen véd. Hirtelen
+  folyamatleállás után megmaradhat: csak a korábbi folyamat leállásának és a
+  bizonylat állapotának ellenőrzése után töröld.
 - A bizonytalan kimenetelű próbálkozásokat nem ismétli meg automatikusan. Az
   állapotfájl törlése vagy javítása előtt ellenőrizd a videólistádat.
 - Megváltozott videófájl vagy ugyanazon mentett feliratnévhez tartozó eltérő felirat
@@ -177,6 +187,12 @@ feliratfájlokat vagy feltöltési visszaigazolásokat.
 ```bash
 python -m pip install -e .
 python -m unittest discover -s tests -v
+```
+
+Valódi Chromium, magyar és angol helyi űrlapokkal, letiltott hálózattal:
+
+```bash
+VIDEA_BROWSER_TESTS=1 python -m unittest discover -s tests -v
 ```
 
 A tesztek ideiglenes fájlokat és szimulált böngésző-/HTTP-válaszokat használnak.
@@ -282,8 +298,9 @@ videa-uploader upload video.mp4 --title "Example" --subtitle subtitles.srt --sub
 ```
 
 The default destination is normal Videa, category `film/animáció`. Use
-`--category` with another exact category label supported by the normal upload
-form. This client does not select VideaKid. Browser dialogs are handled following
+`--category` with a category ID (for example `13`) or an exact label supported
+by the current upload form. The default film/animation category uses ID 13;
+login, tags, terms, and saving work with both Hungarian and English labels. This client does not select VideaKid. Browser dialogs are handled following
 the original upload flow: it opens the terms dialog, checks the required
 acceptance box, and selects no paid promotion. It does not burn subtitles into
 the MP4.
@@ -351,8 +368,13 @@ functions accept `state_path=...`. Use the same state path for both operations.
 
 - Completed uploads and identical subtitles are reused without another upload.
 - Uploading and metadata saving are acknowledged separately.
-- If metadata acknowledgement is lost, the client reads the video list and
-  checks the exact video identifier before reporting success.
+- An `uploaded` receipt resumes metadata on the verified owned draft without
+  transferring the video again. File identity and the draft ID must still match.
+- A lost save acknowledgement (`publishing`) requires manual reconciliation.
+  A listed draft is not proof of a successful metadata save.
+- A `.videa.json.lock` file prevents concurrent calls. After a hard process crash,
+  remove a leftover lock only after verifying that the earlier process is stopped
+  and reconciling its upload receipt.
 - Uncertain attempts are not retried automatically. Check your video list before
   removing or correcting their state file.
 - Changed video files or different subtitles under the same saved track name
@@ -369,6 +391,9 @@ included in this repository.
 python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
+
+Run real Chromium against offline HU/EN fixtures with
+`VIDEA_BROWSER_TESTS=1 python -m unittest discover -s tests -v`.
 
 Tests use temporary files and mocked browser/HTTP responses. They do not log
 in, call live services, or publish videos. CI runs the same tests on Python

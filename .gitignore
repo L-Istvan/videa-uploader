@@ -30,3 +30,5 @@ session.json
 .vscode/
 .DS_Store
 Thumbs.db
+
+*.videa.json.lock

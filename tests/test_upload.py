@@ -27,9 +27,11 @@ class UploadTests(unittest.TestCase):
     def test_multiword_tags_are_entered_separately_and_confirmed(self):
         page = MagicMock()
         tags = ['Series 25 magyar felirattal', 'Series 25 rész', 'Series 25']
-        page.locator.return_value.evaluate_all.return_value = tags
+        locators = {}
+        page.locator.side_effect = lambda selector: locators.setdefault(selector, MagicMock())
+        page.locator('.videa-keyword[data-value]').evaluate_all.return_value = tags
         u.fill_metadata(page, 'Title', 'Description', tags=tags)
-        field = page.get_by_role.return_value
+        field = page.locator('#video-upload-keywords-text')
         self.assertEqual([c.args[0] for c in field.fill.call_args_list], tags)
         self.assertEqual([c.args[0] for c in field.press.call_args_list], ['Enter'] * 3)
 
@@ -204,7 +206,7 @@ class UploadTests(unittest.TestCase):
         self.assertIsNone(u.saved_video_url('<a href="/videok/a/test-othercode">Teszt</a>', VCODE))
         self.assertIsNone(u.saved_video_url('<p>' + VCODE + '</p>', VCODE))
 
-    def test_save_timeout_is_success_only_if_video_is_in_own_list(self):
+    def test_save_timeout_is_not_confirmed_by_a_listed_draft(self):
         for found in (True, False):
             with self.subTest(found=found), tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
                 video = Path(tmp) / 'episode.mp4'
@@ -217,18 +219,115 @@ class UploadTests(unittest.TestCase):
                 listing = browser.new_context.return_value.request.get.return_value
                 listing.ok = True
                 listing.text.return_value = f'<a href="{url}">Test</a>' if found else '<p>Más videók</p>'
-                if found:
-                    self.assertEqual(u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json'), url)
-                else:
-                    with self.assertRaisesRegex(RuntimeError, 'publishing'):
-                        u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
+                with self.assertRaisesRegex(RuntimeError, 'publishing'):
+                    u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
                 state = json.loads(video.with_suffix('.videa.json').read_text())
-                self.assertEqual(state['status'], 'complete' if found else 'publishing')
+                self.assertEqual(state['status'], 'publishing')
                 self.assertEqual(page.expect_response.call_count, 2)
 
     def test_metadata_selects_regular_videa_film_category(self):
         page = MagicMock()
+        locators = {}
+        page.locator.side_effect = lambda selector: locators.setdefault(selector, MagicMock())
         u.fill_metadata(page, 'Test', '')
-        page.get_by_label.return_value.select_option.assert_called_once_with('0')
-        page.locator.assert_any_call('#category_select')
-        page.locator.return_value.select_option.assert_called_once_with(label='film/animáció')
+        page.get_by_label.assert_not_called()
+        page.locator('#item_content_rating').select_option.assert_called_once_with('0')
+        page.locator('#category_select').select_option.assert_called_once_with(value='13')
+
+    def uploaded_state(self, video, status='uploaded'):
+        stat = video.stat()
+        data = {'file': {'path': str(video.resolve()), 'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns},
+                'status': status, 'vcode': VCODE, 'url': u.HOME + '/player?v=' + VCODE}
+        video.with_suffix('.videa.json').write_text(json.dumps(data))
+        return data
+
+    def prepare_resume(self, playwright):
+        browser, page = self.setup_browser(playwright)
+        params = dict(PARAMS, vcode=VCODE, is_draft=True)
+        page.locator.return_value.all_text_contents.return_value = [
+            'page = new VIDEA.pages.upload(' + json.dumps(params) + ');']
+        listing = browser.new_context.return_value.request.get.return_value
+        listing.ok = True
+        listing.text.return_value = f'<a href="/feltoltes/{VCODE}">Edit</a>'
+        saved = MagicMock()
+        saved.value = response({'code': 0})
+        page.expect_response.return_value.__enter__.return_value = saved
+        return browser, page
+
+    def test_uploaded_draft_resumes_metadata_without_another_file_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'
+            video.write_bytes(b'video')
+            self.uploaded_state(video)
+            browser, page = self.prepare_resume(playwright)
+            with patch('videa_uploader.upload.open_upload') as opened:
+                url = u.upload_video(video, title='Correct title', session_path=Path(tmp) / 'session.json')
+                opened.assert_called_once_with(page, email=None, password=None, vcode=VCODE)
+            self.assertEqual(url, u.HOME + '/player?v=' + VCODE)
+            page.locator.return_value.set_input_files.assert_not_called()
+            self.assertEqual(page.expect_response.call_count, 1)
+            self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text())['status'], 'complete')
+            browser.close.assert_called_once()
+
+    def test_unowned_or_different_or_published_draft_is_never_saved_or_uploaded(self):
+        for failure in ('ownership', 'vcode', 'published'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+                video = Path(tmp) / 'episode.mp4'
+                video.write_bytes(b'video')
+                before = self.uploaded_state(video)
+                browser, page = self.prepare_resume(playwright)
+                if failure == 'ownership':
+                    browser.new_context.return_value.request.get.return_value.text.return_value = f'<a href="/player?v={VCODE}">Public only</a>'
+                else:
+                    params = dict(PARAMS, vcode='differentcode123' if failure == 'vcode' else VCODE, is_draft=failure != 'published')
+                    page.locator.return_value.all_text_contents.return_value = ['new VIDEA.pages.upload(' + json.dumps(params) + ');']
+                with self.assertRaisesRegex(RuntimeError, 'piszkozatként'), patch('videa_uploader.upload.fill_metadata') as fill:
+                    u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
+                fill.assert_not_called()
+                page.expect_response.assert_not_called()
+                page.locator.return_value.set_input_files.assert_not_called()
+                self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text()), before)
+
+    def test_metadata_timeout_retains_uploaded_receipt_and_reports_the_field(self):
+        page = MagicMock()
+        page.locator.return_value.select_option.side_effect = PlaywrightTimeout('private call log')
+        with self.assertRaisesRegex(RuntimeError, 'tartalomtípus; hibatípus: TimeoutError') as error:
+            u.fill_metadata(page, 'Test', '')
+        self.assertNotIn('private call log', str(error.exception))
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'
+            video.write_bytes(b'video')
+            before = self.uploaded_state(video)
+            self.prepare_resume(playwright)
+            with patch('videa_uploader.upload.fill_metadata', side_effect=RuntimeError('tartalomtípus')):
+                with self.assertRaisesRegex(RuntimeError, 'tartalomtípus'):
+                    u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
+            self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text()), before)
+            self.assertFalse(video.with_suffix('.videa.json.lock').exists())
+
+    def test_publishing_is_never_automatically_retried(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'
+            video.write_bytes(b'video')
+            self.uploaded_state(video, status='publishing')
+            with self.assertRaisesRegex(RuntimeError, 'bizonytalan'):
+                u.upload_video(video, title='Test')
+            playwright.assert_not_called()
+
+    def test_active_or_crashed_uploader_lock_prevents_duplicate_calls(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'
+            video.write_bytes(b'video')
+            lock = video.with_suffix('.videa.json.lock')
+            lock.write_text('')
+            with self.assertRaisesRegex(RuntimeError, 'zárolása'):
+                u.upload_video(video, title='Test')
+            self.assertTrue(lock.exists())
+            playwright.assert_not_called()
+
+    def test_only_exact_owned_edit_link_confirms_resume(self):
+        for link, expected in ((f'/feltoltes/{VCODE}', True),
+                               (f'https://other.example/feltoltes/{VCODE}', False),
+                               (f'/player?v={VCODE}', False),
+                               ('/feltoltes/differentcode123', False)):
+            self.assertEqual(u.owns_draft_link(f'<a href="{link}">Edit</a>', VCODE), expected)
