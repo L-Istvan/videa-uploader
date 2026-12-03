@@ -138,6 +138,73 @@ def saved_video_url(html, vcode):
             return href
     return None
 
+def _text(value):
+    return ' '.join(value.split())
+
+
+def verified_saved_metadata(context, vcode, title, description, tags, category):
+    """Only GETs: require the exact owned editor and all requested stored metadata."""
+    try:
+        editor = context.request.get(HOME + '/video_adatai/' + vcode, timeout=30000)
+        location = urlparse(editor.url) if isinstance(editor.url, str) else None
+        if (not editor.ok or location is None or location.scheme != 'https'
+                or location.hostname not in ('videa.hu', 'www.videa.hu')
+                or location.path.rstrip('/') != '/video_adatai/' + vcode):
+            return None
+        html = editor.text()
+        if not isinstance(html, str):
+            return None
+        soup = BeautifulSoup(html, 'html.parser')
+        identity = False
+        for script in soup.select('script:not([src])'):
+            text = script.get_text()
+            for match in re.finditer(r'new\s+VIDEA\.pages\.\w+\s*\(\s*', text):
+                try:
+                    params, _ = json.JSONDecoder().raw_decode(text[match.end():])
+                except ValueError:
+                    continue
+                if isinstance(params, dict) and params.get('vcode') == vcode:
+                    identity = True
+        form = soup.select_one('#form-upload-video')
+        if not identity or form is None:
+            return None
+        saved_title = form.select_one('#video-title')
+        saved_description = form.select_one('#video-description')
+        keywords = form.select_one('input[name="video-upload-keywords"]')
+        if saved_title is None or saved_description is None or keywords is None:
+            return None
+        if _text(saved_title.get('value', '')) != _text(title):
+            return None
+        saved_plaintext = BeautifulSoup(saved_description.get_text(), 'html.parser').get_text(' ', strip=True)
+        if _text(saved_plaintext) != _text(description):
+            return None
+        saved_tags = {tag.strip() for tag in keywords.get('value', '').split(',')}
+        # The Videa editor returns server-normalized keywords capped at 30 characters.
+        if not {tag[:30] for tag in tags}.issubset(saved_tags):
+            return None
+        # Unknown numeric categories cannot be verified from an editor's tag text.
+        film = category.casefold() in ('film/animáció', 'film & animation', '13')
+        if not film and (category.isdecimal() or category not in saved_tags):
+            return None
+        listing = context.request.get(HOME + '/videoim', timeout=30000)
+        if not listing.ok:
+            return None
+        listing_html = listing.text()
+        if not isinstance(listing_html, str):
+            return None
+        url = saved_video_url(listing_html, vcode)
+        if not url:
+            return None
+        location = urlparse(url)
+        if (location.scheme != 'https' or location.username or location.password
+                or location.port not in (None, 443)
+                or film and not location.path.startswith('/videok/film-animacio/')):
+            return None
+        return url
+    except PlaywrightError:
+        return None
+
+
 def upload_video(video, *, title, description='', headless=False,
                  timeout_seconds=7200, session_path=SESSION, email=None, password=None,
                  category='film/animáció', state_path=None, force=False, tags=()):
@@ -185,6 +252,7 @@ def _upload_video(video, *, title, description='', headless=False,
         state_path.rename(backup)
         print(f'Videa: kényszerített új feltöltés; a korábbi állapot mentése: {backup}', flush=True)
     resuming = False
+    confirming = False
     if state_path.exists():
         state = json.loads(state_path.read_text())
         if state.get('file') != identity:
@@ -194,16 +262,17 @@ def _upload_video(video, *, title, description='', headless=False,
                   'Az új cím és leírás ilyenkor nem módosítja a meglévő videót. '
                   'Ezeket a Videa webes felületén szerkesztheted.', flush=True)
             return state['url']
-        if (state.get('status') == 'uploaded' and isinstance(state.get('vcode'), str)
+        if (state.get('status') in ('uploaded', 'publishing') and isinstance(state.get('vcode'), str)
                 and re.fullmatch(r'[A-Za-z0-9]{16}', state['vcode'])):
-            resuming = True
+            confirming = state['status'] == 'publishing'
+            resuming = not confirming
         else:
             raise RuntimeError(f'Korábbi Videa-feltöltés eredménye bizonytalan ({state.get("status")}). '
                                f'Ellenőrizd a saját videóidat és ezt a mentést: {state_path}')
 
     session_path = Path(session_path).expanduser()
     # Az x mód a párhuzamos feltöltés véletlen elindítását is megakadályozza.
-    if not resuming:
+    if not resuming and not confirming:
         state = {'file': identity, 'status': 'preparing'}
         with state_path.open('x', encoding='utf-8') as file:
             json.dump(state, file)
@@ -215,6 +284,16 @@ def _upload_video(video, *, title, description='', headless=False,
                 context = browser.new_context(locale='hu-HU', storage_state=str(session_path) if session_path.exists() else None)
                 page = context.new_page()
                 page.set_default_timeout(30000)
+                if confirming:
+                    confirmed = verified_saved_metadata(context, state['vcode'], title, description, tags, category)
+                    if not confirmed:
+                        raise RuntimeError('A korábbi adatlapmentés még nem igazolható minden kért adattal. '
+                                           'Nem mentek újra és nem töltök fel fájlt; később újraellenőrizhető. '
+                                           f'Bizonylat: {state_path}')
+                    state.update(status='complete', url=confirmed)
+                    atomic_json(state_path, state)
+                    print('Videa: a korábban elmentett adatlap visszaellenőrizve, fájlátvitel és új mentés nélkül.', flush=True)
+                    return confirmed
                 print('Videa: feltöltőoldal megnyitása és bejelentkezés ellenőrzése...', flush=True)
                 if resuming:
                     print('Videa: már feltöltött piszkozat folytatása, új fájlátvitel nélkül...', flush=True)
@@ -253,9 +332,16 @@ def _upload_video(video, *, title, description='', headless=False,
                 print('Videa: a fájlátvitel kész, az adatlap mentése következik...', flush=True)
                 # A piszkozat már a fájlátvitel után is megjelenhet a listában:
                 # önmagában a link jelenléte nem igazolja az adatlap mentését.
-                with page.expect_response(is_save_response, timeout=60000) as pending:
-                    page.locator('#form-upload-video input[type="submit"]').click()
-                checked_response(pending.value, 'adatlapmentés')
+                try:
+                    with page.expect_response(is_save_response, timeout=60000) as pending:
+                        page.locator('#form-upload-video input[type="submit"]').click(no_wait_after=True)
+                    checked_response(pending.value, 'adatlapmentés')
+                except PlaywrightError:
+                    # Navigation can discard a response body even after the save succeeded.
+                    confirmed = verified_saved_metadata(context, vcode, title, description, tags, category)
+                    if not confirmed:
+                        raise
+                    state['url'] = confirmed
                 state['status'] = 'complete'
                 atomic_json(state_path, state)
                 return state['url']

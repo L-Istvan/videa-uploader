@@ -1,6 +1,7 @@
 """Videa-feltöltés tesztjei hamis böngészővel, külső műveletek nélkül."""
 
 import json
+from html import escape
 from pathlib import Path
 import tempfile
 import unittest
@@ -305,14 +306,16 @@ class UploadTests(unittest.TestCase):
             self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text()), before)
             self.assertFalse(video.with_suffix('.videa.json.lock').exists())
 
-    def test_publishing_is_never_automatically_retried(self):
+    def test_unverified_publishing_never_saves_or_uploads_again(self):
         with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
             video = Path(tmp) / 'episode.mp4'
             video.write_bytes(b'video')
             self.uploaded_state(video, status='publishing')
-            with self.assertRaisesRegex(RuntimeError, 'bizonytalan'):
+            with self.assertRaisesRegex(RuntimeError, 'nem igazolható'):
                 u.upload_video(video, title='Test')
-            playwright.assert_not_called()
+            page = playwright.return_value.__enter__.return_value.chromium.launch.return_value.new_context.return_value.new_page.return_value
+            page.expect_response.assert_not_called()
+            page.locator.return_value.set_input_files.assert_not_called()
 
     def test_active_or_crashed_uploader_lock_prevents_duplicate_calls(self):
         with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
@@ -331,3 +334,73 @@ class UploadTests(unittest.TestCase):
                                (f'/player?v={VCODE}', False),
                                ('/feltoltes/differentcode123', False)):
             self.assertEqual(u.owns_draft_link(f'<a href="{link}">Edit</a>', VCODE), expected)
+
+    def verified_context(self, context, *, title='Test', description='Description', tags=('Episode 26',),
+                         category_path='film-animacio', editor_vcode=VCODE):
+        editor = MagicMock(ok=True, url=u.HOME + '/video_adatai/' + VCODE)
+        editor.text.return_value = (
+            '<form id="form-upload-video"><input id="video-title" value="' + escape(title, quote=True) + '">'
+            '<textarea id="video-description">' + escape('<p>'+description+'</p>') + '</textarea>'
+            '<input name="video-upload-keywords" value="' + escape(','.join(tags), quote=True) + '"></form>'
+            '<script>new VIDEA.pages.update(' + json.dumps({'vcode': editor_vcode}) + ');</script>')
+        listing = MagicMock(ok=True)
+        listing.text.return_value = f'<a href="{u.HOME}/videok/{category_path}/test-{VCODE}">Test</a>'
+        context.request.get.side_effect = [editor, listing]
+        return editor, listing
+
+    def test_readback_requires_all_metadata_and_the_exact_video(self):
+        for mismatch in ('none', 'title', 'description', 'tag', 'id', 'category', 'login', 'missing_field', 'not_listed'):
+            with self.subTest(mismatch=mismatch):
+                context = MagicMock()
+                editor, listing = self.verified_context(context,
+                    title='Wrong' if mismatch == 'title' else 'Test',
+                    description='Wrong' if mismatch == 'description' else 'Description',
+                    tags=('Wrong',) if mismatch == 'tag' else ('Episode 26',),
+                    editor_vcode='differentcode123' if mismatch == 'id' else VCODE,
+                    category_path='sport' if mismatch == 'category' else 'film-animacio')
+                if mismatch == 'login': editor.url = u.HOME + '/belepes'
+                if mismatch == 'missing_field': editor.text.return_value = '<form id="form-upload-video"></form>'
+                if mismatch == 'not_listed': listing.text.return_value = '<p>Other video</p>'
+                result = u.verified_saved_metadata(context, VCODE, 'Test', 'Description', ['Episode 26'], 'film/animáció')
+                self.assertEqual(bool(result), mismatch == 'none')
+                context.request.post.assert_not_called()
+
+    def test_readback_accepts_html_description_and_server_truncated_keywords(self):
+        context = MagicMock()
+        long_tag = 'Daha 17 26 rész magyar felirattal'
+        self.verified_context(context, description='First paragraph.</p><p><br></p><p>Second paragraph.', tags=(long_tag[:30],))
+        result = u.verified_saved_metadata(context, VCODE, 'Test', 'First paragraph.\n\nSecond paragraph.', [long_tag], '13')
+        self.assertTrue(result)
+
+    def test_publishing_receipt_is_reconciled_without_another_save_or_upload(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'; video.write_bytes(b'video')
+            self.uploaded_state(video, status='publishing')
+            browser, page = self.setup_browser(playwright)
+            self.verified_context(browser.new_context.return_value)
+            with patch('videa_uploader.upload.open_upload') as opened:
+                url = u.upload_video(video, title='Test', description='Description', tags=['Episode 26'], session_path=Path(tmp)/'session.json')
+            opened.assert_not_called()
+            page.expect_response.assert_not_called()
+            page.locator.return_value.set_input_files.assert_not_called()
+            self.assertTrue(url.endswith(VCODE))
+            self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text())['status'], 'complete')
+
+    def test_lost_save_body_is_recovered_only_from_complete_metadata_readback(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'; video.write_bytes(b'video')
+            browser, page = self.setup_browser(playwright)
+            transfer, saved = MagicMock(), MagicMock()
+            transfer.value = response({'code': 0, 'vcode': VCODE})
+            saved.value = response({'code': 0})
+            saved.value.json.side_effect = u.PlaywrightError('Response body lost during navigation')
+            page.expect_response.return_value.__enter__.side_effect = [transfer, saved]
+            self.verified_context(browser.new_context.return_value)
+            self.assertTrue(u.upload_video(video, title='Test', description='Description', tags=[], session_path=Path(tmp)/'session.json').endswith(VCODE))
+            self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text())['status'], 'complete')
+            page.locator.return_value.click.assert_any_call(no_wait_after=True)
+
+    def test_readback_does_not_ignore_literal_markup_in_requested_plaintext(self):
+        context = MagicMock()
+        self.verified_context(context, title='Test', description='<b>Literal</b>')
+        self.assertIsNone(u.verified_saved_metadata(context, VCODE, 'Test', '<b>Literal</b>', ['Episode 26'], '13'))

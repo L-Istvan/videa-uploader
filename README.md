@@ -167,7 +167,11 @@ paraméter használható. Mindkét művelethez ugyanazt az állapotfájlt add me
   ugyanazzal a paranccsal az igazoltan saját, szerkeszthető piszkozat folytatható;
   a videófájlt nem küldi fel újra. A helyi fájl azonosságát és a Videa-azonosítót
   ellenőrzi, és az eredeti bizonylatot megőrzi.
-- Ha a mentés visszaigazolása elveszik (`publishing`), kézi ellenőrzés szükséges.
+- Ha a mentés visszaigazolása elveszik (`publishing`), csak olvasással ellenőrzi
+  a saját szerkesztőoldalon a videóazonosítót, címet, leírást és címkéket, valamint
+  a videólistában a végleges hivatkozást és kategóriát. Teljes egyezésnél új mentés
+  nélkül készre állítja a bizonylatot; hiánynál vagy eltérésnél nem ír semmit a Videán.
+  A Videa a címkéket legfeljebb 30 karakteren tárolja; ezt az ellenőrzés figyelembe veszi.
   A piszkozat puszta jelenléte a videólistában nem bizonyít sikeres mentést.
 - A `.videa.json.lock` fájl párhuzamos könyvtárhívások ellen véd. Hirtelen
   folyamatleállás után megmaradhat: csak a korábbi folyamat leállásának és a
@@ -370,8 +374,12 @@ functions accept `state_path=...`. Use the same state path for both operations.
 - Uploading and metadata saving are acknowledged separately.
 - An `uploaded` receipt resumes metadata on the verified owned draft without
   transferring the video again. File identity and the draft ID must still match.
-- A lost save acknowledgement (`publishing`) requires manual reconciliation.
-  A listed draft is not proof of a successful metadata save.
+- A lost save acknowledgement (`publishing`) is reconciled with read-only GETs:
+  the owned editor must match the video ID, title, description, and tags, while
+  the listing must confirm the final URL and category. A full match completes
+  the receipt without saving again; incomplete or different metadata stays blocked.
+  Verification accounts for Videa truncating stored keywords to 30 characters.
+  A listed draft alone is not proof of a successful metadata save.
 - A `.videa.json.lock` file prevents concurrent calls. After a hard process crash,
   remove a leftover lock only after verifying that the earlier process is stopped
   and reconciling its upload receipt.
