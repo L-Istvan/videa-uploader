@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from ._storage import atomic_json
 from .session import HOME, SESSION, open_upload
+from ._transfer import transfer_video
 
 
 def upload_parameters(scripts):
@@ -45,7 +46,15 @@ def checked_response(response, action):
     if not response.ok:
         raise RuntimeError(f'Videa {action}: HTTP {response.status}.')
     try:
-        data = response.json()['response']
+        payload = response.json()
+    except ValueError:
+        raise RuntimeError(f'Videa {action}: ismeretlen szerverválasz.') from None
+    return checked_data(payload, action)
+
+
+def checked_data(payload, action):
+    try:
+        data = payload['response']
         code = data['code']
     except (ValueError, KeyError, TypeError):
         raise RuntimeError(f'Videa {action}: ismeretlen szerverválasz.') from None
@@ -316,10 +325,13 @@ def _upload_video(video, *, title, description='', headless=False,
                     state['status'] = 'transferring'
                     atomic_json(state_path, state)
                     print(f'Videa: fájl feltöltése ({stat.st_size / 1_000_000_000:.2f} GB)...', flush=True)
-                    with page.expect_response(lambda r: r.url == upload_url and r.request.method == 'POST',
-                                              timeout=timeout_seconds * 1000) as pending:
-                        page.locator('#upFile').set_input_files(str(video))
-                    uploaded = checked_response(pending.value, 'fájlfeltöltés')
+                    def report_transfer(snapshot):
+                        state['transfer'] = snapshot
+                        atomic_json(state_path, state)
+
+                    uploaded = checked_data(transfer_video(
+                        page, video, upload_url, timeout_seconds=timeout_seconds,
+                        report=report_transfer), 'fájlfeltöltés')
                     vcode = uploaded.get('vcode', '')
                     if not isinstance(vcode, str) or not re.fullmatch(r'[A-Za-z0-9]{16}', vcode):
                         raise RuntimeError('A Videa nem adott érvényes videóazonosítót.')

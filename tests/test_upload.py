@@ -65,7 +65,7 @@ class UploadTests(unittest.TestCase):
                 transfer, saved = MagicMock(), MagicMock()
                 transfer.value = response({'code': 0, 'vcode': VCODE})
                 saved.value = response({'code': 0})
-                page.expect_response.return_value.__enter__.side_effect = [transfer, saved]
+                page.expect_response.return_value.__enter__.side_effect = [saved]
                 url = u.upload_video(video, title='New title', force=True, headless=True,
                                      state_path=target, session_path=Path(tmp) / 'session.json')
                 self.assertEqual(url, u.HOME + '/player?v=' + VCODE)
@@ -73,7 +73,7 @@ class UploadTests(unittest.TestCase):
                 self.assertEqual(len(backups), 1)
                 self.assertEqual(backups[0].read_text(), previous)
                 self.assertEqual(json.loads(target.read_text())['status'], 'complete')
-                page.locator.return_value.set_input_files.assert_called_once_with(str(video))
+                self.transfer.assert_called_once()
                 playwright.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(headless=True)
 
     def setup_browser(self, playwright):
@@ -84,6 +84,8 @@ class UploadTests(unittest.TestCase):
         page.url = u.HOME + '/feltoltes'
         page.locator.return_value.all_text_contents.return_value = [
             'page = new VIDEA.pages.feltoltes(' + json.dumps(PARAMS) + ');']
+        self.transfer = self.enterContext(patch('videa_uploader.upload.transfer_video',
+            return_value={'response': {'code': 0, 'vcode': VCODE}}))
         return browser, page
 
     def test_parameters_are_read_from_real_page_shape(self):
@@ -102,12 +104,12 @@ class UploadTests(unittest.TestCase):
             transfer.value = response({'code': 0, 'vcode': VCODE})
             saved = MagicMock()
             saved.value = response({'code': 0})
-            page.expect_response.return_value.__enter__.side_effect = [transfer, saved]
+            page.expect_response.return_value.__enter__.side_effect = [saved]
             url = u.upload_video(video, title='Test episode', session_path=session)
             self.assertEqual(url, u.HOME + '/player?v=' + VCODE)
             state = json.loads(video.with_suffix('.videa.json').read_text())
             self.assertEqual(state['status'], 'complete')
-            self.assertEqual(page.expect_response.call_count, 2)
+            self.assertEqual(page.expect_response.call_count, 1)
             browser.close.assert_called_once()
             self.assertEqual(session.stat().st_mode & 0o777, 0o600)
             u.upload_video(video, title='Test episode', session_path=session)
@@ -118,8 +120,8 @@ class UploadTests(unittest.TestCase):
             video = Path(tmp) / 'episode.mp4'
             video.write_bytes(b'video')
             _, page = self.setup_browser(playwright)
-            page.expect_response.return_value.__enter__.side_effect = PlaywrightTimeout('timeout')
-            with self.assertRaisesRegex(RuntimeError, 'időkorlátot'):
+            self.transfer.side_effect = RuntimeError('Videa fájlfeltöltés megszakadt: net::ERR_CONNECTION_RESET')
+            with self.assertRaisesRegex(RuntimeError, 'ERR_CONNECTION_RESET'):
                 u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
             self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text())['status'], 'transferring')
             with self.assertRaisesRegex(RuntimeError, 'bizonytalan'):
@@ -134,7 +136,7 @@ class UploadTests(unittest.TestCase):
             transfer, saved = MagicMock(), MagicMock()
             transfer.value = response({'code': 0, 'vcode': VCODE})
             saved.value = response({'code': 4})
-            page.expect_response.return_value.__enter__.side_effect = [transfer, saved]
+            page.expect_response.return_value.__enter__.side_effect = [saved]
             with self.assertRaisesRegex(RuntimeError, 'adatlapmentés.*4'):
                 u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
             state = json.loads(video.with_suffix('.videa.json').read_text())
@@ -171,6 +173,39 @@ class UploadTests(unittest.TestCase):
             page.expect_response.assert_not_called()
             page.locator.return_value.set_input_files.assert_not_called()
             self.assertFalse(video.with_suffix('.videa.json').exists())
+
+    def test_large_files_use_account_size_and_duration_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / 'large.mp4'
+            video.write_bytes(b'x' * 1500)
+            for duration, allowed in (('7199', True), ('7200', False), ('nan', False), ('0', False)):
+                with self.subTest(duration=duration), patch.object(u.shutil, 'which', return_value='/usr/bin/ffprobe'), \
+                        patch.object(u.subprocess, 'run', return_value=MagicMock(stdout=duration)):
+                    if allowed:
+                        u.check_upload_limits(video, PARAMS)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'időkorlátját'):
+                            u.check_upload_limits(video, PARAMS)
+
+    def test_failed_transfer_preserves_sanitized_diagnostics_and_requires_review(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('videa_uploader.upload.sync_playwright') as playwright:
+            video = Path(tmp) / 'episode.mp4'
+            video.write_bytes(b'video')
+            self.setup_browser(playwright)
+            snapshot = {'phase': 'error', 'loaded': 12, 'network_error': 'net::ERR_CONNECTION_RESET'}
+            def failed(*args, report, **kwargs):
+                report(snapshot)
+                raise RuntimeError('Videa fájlfeltöltés megszakadt')
+            self.transfer.side_effect = failed
+            with self.assertRaisesRegex(RuntimeError, 'megszakadt'):
+                u.upload_video(video, title='Test', session_path=Path(tmp)/'session.json')
+            saved = json.loads(video.with_suffix('.videa.json').read_text())
+            self.assertEqual(saved['status'], 'transferring')
+            self.assertEqual(saved['transfer'], snapshot)
+            self.assertFalse(video.with_suffix('.videa.json.lock').exists())
+            with self.assertRaisesRegex(RuntimeError, 'bizonytalan'):
+                u.upload_video(video, title='Test')
+            self.assertEqual(self.transfer.call_count, 1)
 
     def test_login_error_never_exposes_password_in_exception(self):
         page = MagicMock()
@@ -215,7 +250,7 @@ class UploadTests(unittest.TestCase):
                 browser, page = self.setup_browser(playwright)
                 transfer = MagicMock()
                 transfer.value = response({'code': 0, 'vcode': VCODE})
-                page.expect_response.return_value.__enter__.side_effect = [transfer, PlaywrightTimeout('timeout')]
+                page.expect_response.return_value.__enter__.side_effect = [PlaywrightTimeout('timeout')]
                 url = 'https://videa.hu/videok/film-animacio/test-' + VCODE
                 listing = browser.new_context.return_value.request.get.return_value
                 listing.ok = True
@@ -224,7 +259,7 @@ class UploadTests(unittest.TestCase):
                     u.upload_video(video, title='Test', session_path=Path(tmp) / 'session.json')
                 state = json.loads(video.with_suffix('.videa.json').read_text())
                 self.assertEqual(state['status'], 'publishing')
-                self.assertEqual(page.expect_response.call_count, 2)
+                self.assertEqual(page.expect_response.call_count, 1)
 
     def test_metadata_selects_regular_videa_film_category(self):
         page = MagicMock()
@@ -394,7 +429,7 @@ class UploadTests(unittest.TestCase):
             transfer.value = response({'code': 0, 'vcode': VCODE})
             saved.value = response({'code': 0})
             saved.value.json.side_effect = u.PlaywrightError('Response body lost during navigation')
-            page.expect_response.return_value.__enter__.side_effect = [transfer, saved]
+            page.expect_response.return_value.__enter__.side_effect = [saved]
             self.verified_context(browser.new_context.return_value)
             self.assertTrue(u.upload_video(video, title='Test', description='Description', tags=[], session_path=Path(tmp)/'session.json').endswith(VCODE))
             self.assertEqual(json.loads(video.with_suffix('.videa.json').read_text())['status'], 'complete')

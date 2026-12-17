@@ -101,6 +101,17 @@ korlátokat a program a bejelentkezett fiók űrlapjáról olvassa ki, nem rögz
 értékeket használ. A videóadatok mentésének szerveroldali visszaigazolása még nem
 jelenti azt, hogy a Videa befejezte a videó lejátszáshoz szükséges feldolgozását.
 
+Feltöltés közben 30 másodpercenként naplózza az elküldött bájtokat. A saját XHR
+`error`, `abort`, HTTP- és hálózati hibáit azonnal jelzi; 180 másodpercnyi
+előrehaladás nélküli várakozásnál leáll. Megkülönbözteti az el nem indult
+adatküldést (`not_started`), a fájlátvitelt (`sending`) és a szerver válaszára
+várást (`waiting_response`). A teljes `--timeout` korlát közben is érvényes.
+A bizonylat `transfer` mezője az utolsó mérést tartalmazza: bájtszámok, HTTP-
+és biztonságosan kiírható hálózati hibakód, eltelt és tétlen idő, böngészőhibák
+száma. Nem tartalmaz tokent, cookie-t, kéréscímet vagy nyers konzolszöveget.
+Hibánál a `transferring` állapot szándékosan megmarad: az újrapróbálás előtt
+továbbra is ellenőrizni kell a saját videólistát.
+
 ### Ugyanazon videó ismételt feltöltése
 
 A `--force` kapcsoló figyelmen kívül hagyja a korábbi feltöltési állapotot, és újra
@@ -313,6 +324,14 @@ The browser is visible by default. `--headless` hides it; `--timeout 7200` sets
 the file-transfer timeout in seconds. Upload limits are read from the logged-in
 account's form, not hardcoded. Server acknowledgement of metadata saving does
 not guarantee that Videa has finished processing the video for playback.
+
+Uploads log bytes sent every 30 seconds. XHR/network/HTTP errors fail promptly;
+180 seconds without progress aborts the attempt, distinguishing `not_started`,
+`sending`, and `waiting_response`. The total `--timeout` still applies. The
+receipt's `transfer` field stores byte counts, status, safe network error codes,
+elapsed/idle time and browser error counts. It excludes tokens, cookies, URLs,
+response bodies and raw console text. A failed transfer remains uncertain:
+check your own video list before retrying; it is never automatically duplicated.
 
 ### Upload the same video again
 
