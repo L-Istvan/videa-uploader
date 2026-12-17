@@ -36,7 +36,7 @@ class TransferBrowserTests(unittest.TestCase):
         self.snapshots = []
 
     def fixture(self, *, status=200, body=None, abort=False, stall=False, no_start=False,
-                waiting=False, unrelated=False, progress=False):
+                waiting=False, unrelated=False, progress=False, delayed=False):
         script = """
         document.querySelector('#upFile').onchange = e => {
           const xhr = new XMLHttpRequest();
@@ -63,6 +63,8 @@ class TransferBrowserTests(unittest.TestCase):
                 this.upload.dispatchEvent(new ProgressEvent('progress', {loaded, total:999, lengthComputable:true}));
               }, 50);
             };""" + script
+        if delayed:
+            script = 'setTimeout(() => {' + script + '}, 1000);'
         fixture = '<input id="upFile" type="file"><script>' + script + '</script>'
         def route(r):
             if '/advert' in r.request.url:
@@ -93,6 +95,11 @@ class TransferBrowserTests(unittest.TestCase):
         self.assertNotIn('secret', json.dumps(self.snapshots))
         self.assertNotIn('body', self.snapshots[-1])
         self.assertFalse(self.page.evaluate("() => '__videaUploaderTransfer' in window"))
+
+    def test_file_selection_waits_for_deferred_change_handler(self):
+        self.fixture(delayed=True)
+        self.assertEqual(self.transfer()['response']['code'], 0)
+        self.assertEqual(self.snapshots[-1]['phase'], 'finished')
 
     def test_network_reset_reports_failure_instead_of_waiting_for_total_timeout(self):
         self.fixture(abort=True)

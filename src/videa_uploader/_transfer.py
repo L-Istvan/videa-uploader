@@ -4,6 +4,13 @@ import re
 from time import monotonic
 
 
+READY = '''() => {
+  const input = document.querySelector('#upFile');
+  return input && (typeof input.onchange === 'function' ||
+    !!window.jQuery?._data?.(input, 'events')?.change?.length);
+}'''
+
+
 INSTALL = r'''target => {
   const expected = new URL(target, location.href).href;
   const original = XMLHttpRequest.prototype.open;
@@ -72,6 +79,9 @@ def transfer_video(page, video, upload_url, *, timeout_seconds, stall_timeout_se
         page.on(event, handler)
     installed = False
     try:
+        # An attached file input can precede jQuery's deferred ready callback.
+        # Selecting a file before change is bound silently loses the upload.
+        page.wait_for_function(READY, timeout=30000)
         page.evaluate(INSTALL, upload_url)
         installed = True
         started = last_activity = last_report = monotonic()

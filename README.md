@@ -101,6 +101,8 @@ korlátokat a program a bejelentkezett fiók űrlapjáról olvassa ki, nem rögz
 értékeket használ. A videóadatok mentésének szerveroldali visszaigazolása még nem
 jelenti azt, hogy a Videa befejezte a videó lejátszáshoz szükséges feldolgozását.
 
+Fájlválasztás előtt megvárja a Videa `change` eseménykezelőjének elkészültét;
+egy már megjelent fájlmező önmagában még nem jelent kész feltöltőt.
 Feltöltés közben 30 másodpercenként naplózza az elküldött bájtokat. A saját XHR
 `error`, `abort`, HTTP- és hálózati hibáit azonnal jelzi; 180 másodpercnyi
 előrehaladás nélküli várakozásnál leáll. Megkülönbözteti az el nem indult
@@ -325,7 +327,9 @@ the file-transfer timeout in seconds. Upload limits are read from the logged-in
 account's form, not hardcoded. Server acknowledgement of metadata saving does
 not guarantee that Videa has finished processing the video for playback.
 
-Uploads log bytes sent every 30 seconds. XHR/network/HTTP errors fail promptly;
+File selection waits for the upload input's change handler to be ready; an
+attached input alone is not sufficient. Uploads log bytes sent every 30 seconds.
+XHR/network/HTTP errors fail promptly;
 180 seconds without progress aborts the attempt, distinguishing `not_started`,
 `sending`, and `waiting_response`. The total `--timeout` still applies. The
 receipt's `transfer` field stores byte counts, status, safe network error codes,
